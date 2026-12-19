@@ -109,9 +109,9 @@ end
 function monitor_object(monitor)
   if not monitor then return nil end
   return setmetatable({
-    set_workspace = function(_, spec)
+    set_workspace = function(_, target)
       world.calls = world.calls + 1
-      local workspace = workspace_numbered(tonumber(spec.workspace))
+      local workspace = workspace_numbered(target.id)
       if workspace and workspace.monitor == monitor.name then
         monitor.active = workspace.id
         world.focused = monitor.name
@@ -120,7 +120,7 @@ function monitor_object(monitor)
   }, { __index = function(_, key)
     if key == "focused" then return world.focused == monitor.name end
     if key == "active_workspace" then return workspace_object(workspace_numbered(monitor.active)) end
-    if key == "is_mirror" then return false end
+    if key == "is_mirror" then return monitor.mirrored or false end
     return monitor[key]
   end })
 end
@@ -161,7 +161,8 @@ hl = {
   end,
   get_window = function(selector)
     local address = selector:match("^address:(.+)$")
-    return world.windows[address] and { address = address } or nil
+    local window = world.windows[address]
+    return window and { address = address, workspace = workspace_object(workspace_numbered(window.workspace)) } or nil
   end,
   dsp = {
     focus = function(spec)
@@ -169,6 +170,7 @@ hl = {
         if spec.monitor then
           world.focused = spec.monitor
         elseif spec.window then
+          world.refocused = true
           local window = world.windows[spec.window:match("^address:(.+)$")]
           world.active_window = spec.window:match("^address:(.+)$")
           world.focused = workspace_numbered(window.workspace).monitor
@@ -298,7 +300,7 @@ LUA
 
 run_lua() {
   local state="$tmpdir/state-$1"
-  mkdir -p "$state/omarchy"
+  mkdir -p "$state/omarchy/toggles/hypr"
   ROOT="$ROOT" XDG_STATE_HOME="$state" lua -e "dofile('$tmpdir/fake.lua')" -e "$2"
 }
 
@@ -682,3 +684,53 @@ check(world.windows["0xa"].workspace == 12 and world.windows["0xb"].workspace ==
 check(shows("DP-3") == 12, "the remembered view followed its workspace once, not " .. shows("DP-3"))
 ' || fail "a remembered view follows its original workspace through colliding IDs"
 pass "a remembered view follows its original workspace through colliding IDs"
+
+# A mirror becoming the only output is a handoff, not an extended desktop.
+run_lua mirror '
+local toggle = os.getenv("XDG_STATE_HOME") .. "/omarchy/toggles/hypr/internal-monitor-mirror.lua"
+local file = assert(io.open(toggle, "w"))
+file:write([[hl.monitor({ output = "DP-2", mode = "preferred", position = "auto", scale = 1, mirror = "eDP-1" })]], "\n")
+file:close()
+plug("eDP-1", 0, "Panel", 1)
+plug("DP-2", 1, "External", 11)
+monitor_named("DP-2").mirrored = true
+world.focused = "eDP-1"
+local m = load_module()
+world.handlers["hyprland.start"]()
+window("0xa", 1)
+window("0xb", 9)
+hl.dispatch(hl.dsp.focus({ workspace = "9" }))
+
+world.active_window = "0xb"
+-- The panel disappears during reload. Hyprland picks another occupied workspace.
+unplug("eDP-1")
+monitor_named("DP-2").mirrored = false
+monitor_named("DP-2").active = 1
+m = load_module()
+world.handlers["config.reloaded"]()
+world.handlers["monitor.removed"]({ name = "eDP-1" })
+fire_timers()
+check(world.windows["0xb"].workspace == 9 and shows("DP-2") == 9, "closing lost workspace 9")
+check(not world.refocused, "refocused a window during panel teardown")
+check(state_file():find("0\tDP-2\tPanel", 1, true), "the bar follows the panel block")
+check(m.identities()["DP-2"] == "External", "display settings still use the external identity")
+check(m.workspace_id(hl.get_monitor("DP-2"), 9) == 9, "bindings and bar agree")
+
+-- Choose another workspace while closed. Opening should keep that choice.
+hl.dispatch(m.focus(1))
+plug("eDP-1", 0, "Panel", 9)
+monitor_named("DP-2").mirrored = true
+world.focused = "eDP-1"
+for _, workspace in ipairs(world.workspaces) do workspace.monitor = "eDP-1" end
+load_module()
+world.handlers["config.reloaded"]()
+check(shows("eDP-1") == 1 and world.windows["0xa"].workspace == 1, "opening lost the new selection")
+check(world.windows["0xb"].workspace == 9, "opening renumbered the inactive workspace")
+
+os.remove(toggle)
+monitor_named("DP-2").mirrored = false
+m = load_module()
+world.handlers["monitor.added"]({ name = "DP-2" })
+check(m.workspace_id(hl.get_monitor("DP-2"), 9) == 19, "extended output needs its own block")
+' || fail "a single mirror keeps the panel workspace block and view across lid changes"
+pass "a single mirror keeps the panel workspace block and view across lid changes"
