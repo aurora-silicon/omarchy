@@ -241,8 +241,6 @@ local function identities_of(monitors)
     end
   end
 
-  current = identities
-
   return identities
 end
 
@@ -266,11 +264,42 @@ local function free_block()
   return block
 end
 
+local function identity_of_block(block)
+  for identity, owned in pairs(blocks) do
+    if owned == block then
+      return identity
+    end
+  end
+
+  return nil
+end
+
+-- A configured mirror stops reporting is_mirror when the lid closes.
+-- Read the single generated rule once per config load. Multiple outputs
+-- still need independent blocks, as do ordinary extended desktops.
+local function mirror_pair()
+  local file = io.open(paths.state_home .. "/omarchy/toggles/hypr/internal-monitor-mirror.lua", "r")
+  if not file then
+    return
+  end
+  local rule = file:read("a")
+  file:close()
+  return rule:match('^%s*hl%.monitor%({ output = "([^"]+)", [^\n]-mirror = "([^"]+)" }%)%s*$')
+end
+
+local mirror, panel = mirror_pair()
+
 -- Each connected monitor's block, assigning one to a monitor seen for the first
 -- time. Keyed by connector.
 local function assign(monitors)
   local identities = identities_of(monitors)
   local by_connector = {}
+  -- Only workspace ownership follows the panel. M.identities() continues
+  -- to identify the physical display for mode, scale and position.
+  if #monitors == 1 and monitors[1].name == mirror then
+    identities[mirror] = identity_of_block(0) or identities[mirror]
+  end
+  current = identities
 
   for _, monitor in ipairs(monitors) do
     local identity = identities[monitor.name]
@@ -287,16 +316,6 @@ end
 
 local function block_of_id(id)
   return (id - 1) // SLOTS
-end
-
-local function identity_of_block(block)
-  for identity, owned in pairs(blocks) do
-    if owned == block then
-      return identity
-    end
-  end
-
-  return nil
 end
 
 -- Give a workspace another id, carrying where it came from with it.
@@ -402,7 +421,7 @@ local function show(monitor, id)
   end
 
   if workspace then
-    monitor:set_workspace({ workspace = workspace.name })
+    monitor:set_workspace(workspace)
   else
     hl.dispatch(hl.dsp.focus({ monitor = monitor.name }))
     hl.dispatch(hl.dsp.focus({ workspace = tostring(id) }))
@@ -605,6 +624,9 @@ function M.reconcile(added, gone)
     return
   end
 
+  -- A lid transition can arrive as a reload alone. Restore the shared
+  -- view even when Hyprland already picked another valid local workspace.
+  local shared = #monitors == 1 and (monitors[1].name == mirror or monitors[1].name == panel)
   reconciling = true
   local by_connector, identities = assign(monitors)
   local focused_window = hl.get_active_window()
@@ -750,14 +772,16 @@ function M.reconcile(added, gone)
   -- own workspace. Neither is caught by own_views(). Restore both explicitly.
   for _, monitor in ipairs(monitors) do
     local id = views[identities[monitor.name]]
-    if added and id and block_of_id(id) == by_connector[monitor.name] and not merged[id]
+    if (added or shared) and id and block_of_id(id) == by_connector[monitor.name] and not merged[id]
       and (not monitor.active_workspace or monitor.active_workspace.id ~= id) then
       show(monitor, id)
       changed = true
     end
   end
 
-  if changed then
+  -- With one shared view, show() has already restored focus. Refocusing
+  -- a window on the output being disabled can abort Hyprland (#18448).
+  if changed and not shared then
     local window = focused_window and hl.get_window("address:" .. focused_window.address)
     local workspace = window and window.workspace
     if workspace and workspace.monitor and workspace.monitor.active_workspace
